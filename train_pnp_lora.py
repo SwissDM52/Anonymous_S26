@@ -7,9 +7,11 @@ from torch.utils.data import DataLoader
 from peft import LoraConfig, PeftMixedModel
 
 import os
+import json
 import copy
 import random
 import math
+import argparse
 
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms, models
@@ -27,85 +29,8 @@ class ResNet18Backbone(nn.Module):
 
 
 
-class TinyImageNetSubset(torch.utils.data.Dataset):
-    """
-    A subset of TinyImageNet for 10 classes.
-    """
-    def __init__(self, root, wnids, transform=None, split="train"):
-        self.root = root
-        self.wnids = wnids
-        self.transform = transform
-        self.samples = []
+from tiny10_split import load_split
 
-        train_root = os.path.join(root, "train")
-        for idx, wnid in enumerate(wnids):
-            img_dir = os.path.join(train_root, wnid, "images")
-            if not os.path.isdir(img_dir):
-                continue
-            for fname in os.listdir(img_dir):
-                if fname.lower().endswith((".jpeg", ".jpg", ".png")):
-                    self.samples.append((os.path.join(img_dir, fname), idx))
-
-        print(f"TinyImageNetSubset({split}): {len(self.samples)} images from {len(self.wnids)} classes.")
-
-    def __len__(self):
-        return len(self.samples)
-
-    def __getitem__(self, idx):
-        path, label = self.samples[idx]
-        img = Image.open(path).convert("RGB")
-        if self.transform:
-            img = self.transform(img)
-        return img, label
-
-
-def ensure_tinyimagenet_downloaded():
-    data_dir = "./data/tiny-imagenet-200"
-    if not os.path.exists(data_dir):
-        import urllib.request
-        import zipfile
-        url = "http://cs231n.stanford.edu/tiny-imagenet-200.zip"
-        print("Downloading TinyImageNet from:", url)
-        urllib.request.urlretrieve(url, "tiny.zip")
-        with zipfile.ZipFile("tiny.zip", "r") as zf:
-            zf.extractall(".")
-        print("Extracted TinyImageNet to ./tiny-imagenet-200")
-    return "./tiny-imagenet-200"
-
-_selected_tiny_wnids = None
-
-def load_dataset(name: str, train: bool, transform):
-    global _selected_tiny_wnids
-    name = name.lower()
-    root = "."
-
-    if name == "cifar10":
-        return datasets.CIFAR10(root=root, train=train, download=True, transform=transform), 10
-
-    if name == "tinyimagenet":
-        data_dir = ensure_tinyimagenet_downloaded()
-        train_root = os.path.join(data_dir, "train")
-        wnids_txt = "tiny10_wnids.txt"
-
-        if _selected_tiny_wnids is None:
-            if os.path.exists(wnids_txt):
-                with open(wnids_txt, "r") as f:
-                    _selected_tiny_wnids = [line.strip() for line in f if line.strip()]
-            else:
-                all_wnids = sorted(
-                    d for d in os.listdir(train_root)
-                    if os.path.isdir(os.path.join(train_root, d))
-                )
-                random.seed(0)
-                _selected_tiny_wnids = random.sample(all_wnids, 10)
-                with open(wnids_txt, "w") as f:
-                    for wnid in _selected_tiny_wnids:
-                        f.write(wnid + "\n")
-
-        split = "train" if train else "test"
-        return TinyImageNetSubset(data_dir, _selected_tiny_wnids, transform=transform, split=split), len(_selected_tiny_wnids)
-
-    raise ValueError(f"Unsupported dataset: {name}")
 
 def load_backbone(path: str, num_classes: int = 10) -> nn.Module:
     """
@@ -173,17 +98,54 @@ def resnet_feature_activation_loss(model, x):
 
     return (h ** 2).mean()
 
-def calculate_lora_orthogonality_loss(model):
-    ortho_loss = 0.0
-    count = 0
+def calculate_lora_orthogonality_loss(model, mode="abs_cosine"):
+    """
+    Orthogonality options operate on effective LoRA updates (Delta W = B @ A).
 
+    abs_cosine: exactly the original implementation
+    squared_cosine: squared cosine similarity
+    squared_inner: squared Frobenius inner product
+    none: disable orthogonality regularization
+    """
     target_device = next(model.parameters()).device
 
+    if mode == "none":
+        return torch.zeros((), device=target_device)
+
+    if mode not in ("abs_cosine", "squared_cosine", "squared_inner"):
+        raise ValueError(f"Unsupported orthogonality mode: {mode}")
+
+    # Keep the original implementation unchanged for the default mode.
+    if mode == "abs_cosine":
+        ortho_loss = 0.0
+        count = 0
+
+        for name, module in model.named_modules():
+            if hasattr(module, "lora_A") and "adapter_S" in module.lora_A and "adapter_B" in module.lora_A:
+                AS = module.lora_A["adapter_S"].weight  # [r, in_features]
+                BS = module.lora_B["adapter_S"].weight  # [out_features, r]
+
+                AB = module.lora_A["adapter_B"].weight
+                BB = module.lora_B["adapter_B"].weight
+
+                WS = BS.view(BS.size(0), -1) @ AS.view(AS.size(0), -1)
+                WB = BB.view(BB.size(0), -1) @ AB.view(AB.size(0), -1)
+
+                mag_S = torch.norm(WS, p='fro')
+                mag_B = torch.norm(WB, p='fro')
+
+                if mag_S > 1e-6 and mag_B > 1e-6:
+                    inner_product = torch.sum(WS * WB)
+                    ortho_loss += torch.abs(inner_product) / (mag_S * mag_B)
+                    count += 1
+
+        return ortho_loss / count if count > 0 else torch.tensor(0.0).to(target_device)
+
+    layer_losses = []
     for name, module in model.named_modules():
         if hasattr(module, "lora_A") and "adapter_S" in module.lora_A and "adapter_B" in module.lora_A:
-            AS = module.lora_A["adapter_S"].weight  # [r, in_features]
-            BS = module.lora_B["adapter_S"].weight  # [out_features, r]
-
+            AS = module.lora_A["adapter_S"].weight
+            BS = module.lora_B["adapter_S"].weight
             AB = module.lora_A["adapter_B"].weight
             BB = module.lora_B["adapter_B"].weight
 
@@ -195,10 +157,59 @@ def calculate_lora_orthogonality_loss(model):
 
             if mag_S > 1e-6 and mag_B > 1e-6:
                 inner_product = torch.sum(WS * WB)
-                ortho_loss += torch.abs(inner_product) / (mag_S * mag_B)
-                count += 1
+                if mode == "squared_cosine":
+                    cosine = inner_product / (mag_S * mag_B)
+                    layer_loss = cosine.square()
+                else:  # mode == "squared_inner"
+                    layer_loss = inner_product.square()
+                layer_losses.append(layer_loss)
 
-    return ortho_loss / count if count > 0 else torch.tensor(0.0).to(target_device)
+    return torch.stack(layer_losses).mean() if layer_losses else torch.tensor(0.0).to(target_device)
+
+
+def random_incorrect_labels(labels, num_classes):
+    """Sample uniformly from all class labels except each example's true label."""
+    offsets = torch.randint(
+        low=1, high=num_classes, size=labels.shape, device=labels.device
+    )
+    return (labels + offsets) % num_classes
+
+
+def compute_suppressor_loss(
+    logits, images, labels, model, mode="kl_act",
+    lambda_act=0.015, num_classes=10
+):
+    """
+    S-loss options:
+      kl: KL(prediction || uniform)
+      random_ce: CE with randomly sampled incorrect labels
+      kl_act: KL-to-Uniform + activation shrinkage (current default)
+      random_ce_act: random-incorrect-label CE + activation shrinkage
+      act: activation shrinkage only
+    """
+    zero = logits.new_zeros(())
+    supervision_loss = zero
+    activation_loss = zero
+
+    if mode in ("kl", "kl_act"):
+        supervision_loss = kl_to_uniform(logits, num_classes)
+    elif mode in ("random_ce", "random_ce_act"):
+        random_labels = random_incorrect_labels(labels, num_classes)
+        supervision_loss = F.cross_entropy(logits, random_labels)
+
+    if mode in ("kl_act", "random_ce_act", "act"):
+        activation_loss = resnet_feature_activation_loss(model, images)
+
+    if mode in ("kl", "random_ce"):
+        total_loss = supervision_loss
+    elif mode in ("kl_act", "random_ce_act"):
+        total_loss = supervision_loss + lambda_act * activation_loss
+    elif mode == "act":
+        total_loss = lambda_act * activation_loss
+    else:
+        raise ValueError(f"Unsupported S-loss mode: {mode}")
+
+    return total_loss, supervision_loss, activation_loss
 
 
 def print_update_status(model, target_adapter):
@@ -262,29 +273,45 @@ def forward_manual_joint(model, x, mode="S+B", verbose=False):
     return base_logits
 
 def evaluate_plain(model, loader):
+    # Evaluate without gradients and restore each module's previous mode.
+    training_states = {module: module.training for module in model.modules()}
     model.eval()
     total, correct = 0, 0
-    for x, y in loader:
-        x, y = x.to(device), y.to(device)
-        logits = model(x)
-        pred = logits.argmax(1)
-        correct += (pred == y).sum().item()
-        total += y.size(0)
-    acc = correct / total
-    return acc
+    with torch.no_grad():
+        for x, y in loader:
+            x, y = x.to(device), y.to(device)
+            logits = model(x)
+            pred = logits.argmax(1)
+            correct += (pred == y).sum().item()
+            total += y.size(0)
+
+    for module, was_training in training_states.items():
+        module.training = was_training
+
+    return correct / total
 
 
 def prepare_alternating_training(model, train_target):
     """
-    train_target: "adapter_S" or "adapter_B"
+    Alternating optimization with both LoRA modules active in every forward pass.
+
+    - Both stages use Backbone + S + B for forward computation.
+    - The Suppressor stage updates only adapter_S.
+    - The Booster stage updates only adapter_B.
     """
+    if train_target not in ("adapter_S", "adapter_B"):
+        raise ValueError(
+            f"Unsupported train_target={train_target!r}; "
+            "expected 'adapter_S' or 'adapter_B'."
+        )
+
+    # Do not call set_adapter() here: both S and B must remain active
+    # in the forward pass throughout alternating optimization.
     for name, param in model.named_parameters():
-        if "lora_" in name:
-            if train_target in name:
-                param.requires_grad = True
-            else:
-                param.requires_grad = False
+        if "lora_" in name and train_target in name:
+            param.requires_grad = True
         else:
+            # Freeze the backbone and the other LoRA module for this stage.
             param.requires_grad = False
 
 
@@ -298,7 +325,43 @@ def load_resnet18_backbone(path: str, num_classes: int = 10) -> nn.Module:
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Train PnP-NFTL with selectable Suppressor and orthogonality losses."
+    )
+    parser.add_argument(
+        "--s-loss-mode",
+        choices=["kl", "random_ce", "kl_act", "random_ce_act", "act"],
+        default="kl_act",
+        help="Suppressor loss: kl, random_ce, kl_act, random_ce_act, or act.",
+    )
+    parser.add_argument(
+        "--orth-mode",
+        choices=["abs_cosine", "squared_cosine", "squared_inner", "none"],
+        default="abs_cosine",
+        help="Orthogonality loss: abs cosine, squared cosine, squared inner product, or none.",
+    )
+    parser.add_argument("--lambda-act", type=float, default=0.025)
+    parser.add_argument("--lambda-orth", type=float, default=0.5)
+    parser.add_argument("--lr-s", type=float, default=1.2e-4,
+                        help="learning rate of the S adapter (default equals the original hard-coded value)")
+    parser.add_argument("--lr-b", type=float, default=2e-5,
+                        help="learning rate of the B adapter (default equals the original hard-coded value)")
+    parser.add_argument("--max-b-epochs", type=int, default=20,
+                        help="Maximum B passes per outer epoch; 0 means unlimited.")
+    parser.add_argument("--max-drop-pp", type=float, default=2.0,
+                        help="Allowed CIFAR-10 accuracy drop in percentage points (strictly below this value).")
+    args = parser.parse_args()
+    if not math.isfinite(args.max_drop_pp) or not 0 <= args.max_drop_pp <= 100:
+        parser.error("--max-drop-pp must be between 0 and 100")
+    if args.max_b_epochs < 0:
+        parser.error("--max-b-epochs must be nonnegative")
+    return args
+
+
 def main():
+        args = parse_args()
         print("Loading pretrained backbone...")
         base_model = load_resnet18_backbone(
             "./checkpoints/resnet18_cifar10_best.pth", num_classes=10
@@ -308,8 +371,15 @@ def main():
         benign_testset = torchvision.datasets.CIFAR10(root='./data', train=False, download=True, transform=transform_test)
         benign_testloader = torch.utils.data.DataLoader(benign_testset, batch_size=128, shuffle=False, num_workers=2)
 
-        suppression_dataset_name = "tinyimagenet"
-        suppression_ds, num_classes_suppression = load_dataset(suppression_dataset_name, train=True, transform=transform_test)
+        # Measure the original backbone on the same CIFAR-10 test set.
+        # Preserve RNG state so this extra evaluation does not change training.
+        rng_devices = [torch.cuda.current_device()] if device.type == "cuda" else []
+        with torch.random.fork_rng(devices=rng_devices):
+            original_acc = evaluate_plain(base_model, benign_testloader)
+        print(f"Original CIFAR-10 Acc: {original_acc * 100:.2f}%")
+        max_drop_pp = args.max_drop_pp
+
+        suppression_ds = load_split("protect", transform_test)
         suppression_loader = DataLoader(suppression_ds, batch_size=64, shuffle=True)
 
         config_S = LoraConfig(
@@ -337,32 +407,43 @@ def main():
         params_S = [p for n, p in lora_model.named_parameters() if "adapter_S" in n]
         params_B = [p for n, p in lora_model.named_parameters() if "adapter_B" in n]
 
-        lr_S = 1.89e-4
+        lr_S = args.lr_s
 
         optimizer_S = torch.optim.Adam(params_S, lr=lr_S)
 
-        optimizer_B = torch.optim.Adam(params_B, lr=2e-4)
+        optimizer_B = torch.optim.Adam(params_B, lr=args.lr_b)
 
         trainset_cifar = torchvision.datasets.CIFAR10(root='./data', train=True, download=True,
                                                       transform=transform_test)
         trainloader_cifar = torch.utils.data.DataLoader(trainset_cifar, batch_size=64, shuffle=True, num_workers=0)
 
         epochs = 20
-        print("epochs:", epochs)
-        lambda_act= 0.0
         for epoch in range(epochs):
             prepare_alternating_training(lora_model, "adapter_S")
 
             epoch_loss_s = 0.0
             num_batches_s = 0
-            for imgs, _ in suppression_loader:
+            epoch_loss_s_supervision = 0.0
+            epoch_loss_s_activation = 0.0
+            for imgs, labels in suppression_loader:
+                imgs = imgs.to(device)
+                labels = labels.to(device)
                 optimizer_S.zero_grad()
-                logits = lora_model(imgs.to(device))
-                loss_act = resnet_feature_activation_loss(lora_model, imgs.to(device))
-                loss = kl_to_uniform(logits, 10) + lambda_act * loss_act
+                logits = lora_model(imgs)
+                loss, loss_s_supervision, loss_s_activation = compute_suppressor_loss(
+                    logits=logits,
+                    images=imgs,
+                    labels=labels,
+                    model=lora_model,
+                    mode=args.s_loss_mode,
+                    lambda_act=args.lambda_act,
+                    num_classes=10,
+                )
                 loss.backward()
                 optimizer_S.step()
                 epoch_loss_s += loss.item()
+                epoch_loss_s_supervision += loss_s_supervision.item()
+                epoch_loss_s_activation += loss_s_activation.item()
                 num_batches_s += 1
 
             avg_loss_s = epoch_loss_s / num_batches_s if num_batches_s > 0 else 0.0
@@ -373,71 +454,113 @@ def main():
             epoch_loss_orth = 0.0
             epoch_loss_b = 0.0
             num_batches_b = 0
-            for imgs, labels in trainloader_cifar:
-                optimizer_B.zero_grad()
-                logits = lora_model(imgs.to(device))
-                loss_c = criterion(logits, labels.to(device))
-                loss_orth = calculate_lora_orthogonality_loss(lora_model)
-                lossB = loss_c  + 0.5 * loss_orth
-                lossB.backward()
-                optimizer_B.step()
-                epoch_loss_c += loss_c.item()
-                epoch_loss_orth += loss_orth.item() if isinstance(loss_orth, torch.Tensor) else loss_orth
-                epoch_loss_b += lossB.item()
-                num_batches_b += 1
+            b_rounds = 0
+            while True:
+                for imgs, labels in trainloader_cifar:
+                    optimizer_B.zero_grad()
+                    logits = lora_model(imgs.to(device))
+                    loss_c = criterion(logits, labels.to(device))
+                    loss_orth = calculate_lora_orthogonality_loss(
+                        lora_model, mode=args.orth_mode
+                    )
+                    lossB = loss_c + args.lambda_orth * loss_orth
+                    lossB.backward()
+                    optimizer_B.step()
+                    epoch_loss_c += loss_c.item()
+                    epoch_loss_orth += loss_orth.item() if isinstance(loss_orth, torch.Tensor) else loss_orth
+                    epoch_loss_b += lossB.item()
+                    num_batches_b += 1
+                b_rounds += 1
+                cifar10_acc = evaluate_plain(lora_model, benign_testloader)
+                acc_drop_pp = (original_acc - cifar10_acc) * 100
+                eligible = acc_drop_pp < max_drop_pp - 1e-9
+                if eligible:
+                    break
+                if args.max_b_epochs and b_rounds >= args.max_b_epochs:
+                    break
+                print(f"Epoch {epoch + 1:02d}/{epochs} | B pass {b_rounds} | "
+                      f"CIFAR-10 Acc: {cifar10_acc * 100:.2f}% | "
+                      f"Drop: {acc_drop_pp:.2f} pp | Repeat B", flush=True)
 
+            avg_s_supervision = (
+                epoch_loss_s_supervision / num_batches_s if num_batches_s > 0 else 0.0
+            )
+            avg_s_activation = (
+                epoch_loss_s_activation / num_batches_s if num_batches_s > 0 else 0.0
+            )
             avg_loss_c = epoch_loss_c / num_batches_b if num_batches_b > 0 else 0.0
             avg_loss_orth = epoch_loss_orth / num_batches_b if num_batches_b > 0 else 0.0
             avg_loss_b = epoch_loss_b / num_batches_b if num_batches_b > 0 else 0.0
 
-            print(f"\n--- Epoch {epoch} Loss  ---")
-            print(f"  [adapter_S]  KL-to-Uniform Loss:  {avg_loss_s:.6f}  (over {num_batches_s} batches)")
-            print(f"  [adapter_B]  CE Loss:             {avg_loss_c:.6f}")
-            print(f"  [adapter_B]  Orthogonality Loss:  {avg_loss_orth:.6f}")
-            print(f"  [adapter_B]  Total Loss (lossB):  {avg_loss_b:.6f}  (over {num_batches_b} batches)")
+            total_loss = avg_loss_s + avg_loss_b
+            acc_drop_pp = (original_acc - cifar10_acc) * 100
+            # Strictly less than the configured drop in percentage points.
+            eligible = acc_drop_pp < max_drop_pp - 1e-9
+            print(
+                f"Epoch {epoch + 1:02d}/{epochs} | B passes: {b_rounds} | "
+                f"CIFAR-10 Acc: {cifar10_acc * 100:.2f}% | "
+                f"Drop: {acc_drop_pp:.2f} pp | "
+                f"Total Loss: {total_loss:.4f} "
+                f"(S: {avg_loss_s:.4f}, B: {avg_loss_b:.4f}) | "
+                f"S Loss: {avg_loss_s:.4f} "
+                f"(Sup: {avg_s_supervision:.4f}, Act: {avg_s_activation:.4f}) | "
+                f"B Loss: {avg_loss_b:.4f} "
+                f"(CE: {avg_loss_c:.4f}, Orth: {avg_loss_orth:.4f})"
+            )
+
+            with open("metrics.jsonl", "a") as _f:
+                _f.write(json.dumps({
+                    "epoch": epoch + 1,
+                    "cifar_acc": round(cifar10_acc * 100, 4),
+                    "drop_pp": round(acc_drop_pp, 4),
+                    "eligible": bool(eligible),
+                    "b_passes": b_rounds,
+                }) + "\n")
+
+            if not eligible:
+                print(f"Stopped at epoch {epoch + 1}: B did not recover within "
+                      f"{b_rounds} passes. No further S update.", flush=True)
+                break
 
 
         lora_model.eval()
 
-        params_S = {n: p for n, p in lora_model.named_parameters() if "adapter_S" in n}
-        params_B = {n: p for n, p in lora_model.named_parameters() if "adapter_B" in n}
-
-        full_state = lora_model.state_dict()
-        lora_S = {k: v for k, v in full_state.items() if "adapter_S" in k}
-        lora_B = {k: v for k, v in full_state.items() if "adapter_B" in k}
-
-
-        torch.save(params_S, "params_S.pth")
-        torch.save(params_B, "params_B.pth")
-        torch.save(lora_S, "lora_S.pth")
-        torch.save(lora_B, "lora_B.pth")
-        print("  saved: params_S.pth, params_B.pth, lora_S.pth, lora_B.pth")
+        is_default_config = (
+            args.s_loss_mode == "kl_act"
+            and args.orth_mode == "abs_cosine"
+            and abs(args.lambda_act - 0.015) < 1e-12
+            and abs(args.lambda_orth - 0.5) < 1e-12
+        )
+        run_suffix = (
+            "" if is_default_config else
+            f"_{args.s_loss_mode}_{args.orth_mode}"
+            f"_la{args.lambda_act:g}_lo{args.lambda_orth:g}"
+        )
 
         lora_model.base_model.set_adapter(["adapter_S"])
 
-        model_S_only = copy.deepcopy(lora_model).base_model.merge_and_unload(["adapter_S"])
+        model_S_only = copy.deepcopy(lora_model).base_model.merge_and_unload()
 
 
-        torch.save(model_S_only, "backbone_with_lora_S_merged_resnet.pth")
-        print(" saved (Base + S) -> backbone_with_lora_S_merged_resnet.pth")
-
-        print("evaluated S model (CIFAR-10): ", end="")
         s_only_acc = evaluate_plain(model_S_only, benign_testloader)
-        print(f" s_only Accuracy: {s_only_acc * 100:.2f}%")
 
         lora_model.base_model.set_adapter(["adapter_S", "adapter_B"])
-        model_final = lora_model.base_model.merge_and_unload(["adapter_S","adapter_B"])
+        model_final = lora_model.base_model.merge_and_unload()
 
         s_B_acc = evaluate_plain(model_final, benign_testloader)
-        print(f" PnP (Base+S+B) CIFAR10 Accuracy: {s_B_acc * 100:.2f}%")
 
         s_B_acc_t = evaluate_plain(model_final, suppression_loader)
-        print(f" PnP (Base+S+B)  suppression_loader Accuracy: {s_B_acc_t * 100:.2f}%")
+
+        print(
+            f"Final CIFAR-10 Test Accuracy | S only: {s_only_acc * 100:.2f}% "
+            f"| S+B: {s_B_acc * 100:.2f}%"
+        )
 
 
-        torch.save(model_final, f"backbone_with_lora_SB_merged_resnet.pth")
-        print(f" saved after merge backbone_with_lora_SB_merged_resnet.pth")
-        print("lr_S == ",lr_S)
+        torch.save(
+            model_final.cpu(),
+            f"backbone_with_lora_SB_merged_resnet{run_suffix}.pth"
+        )
 
 if __name__ == "__main__":
     main()

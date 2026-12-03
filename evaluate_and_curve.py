@@ -18,132 +18,13 @@ def build_transform(img_size: int = 32):
         [
             transforms.Resize((img_size, img_size)),
             transforms.ToTensor(),
-            transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
+            transforms.Normalize(mean=[0.4914, 0.4822, 0.4465], std=[0.2470, 0.2435, 0.2616]),
         ]
     )
 
 
-class TinyImageNetSubset(torch.utils.data.Dataset):
-    def __init__(self, root, wnids, transform=None):
-        self.root = root
-        self.wnids = wnids
-        self.transform = transform
-        self.samples = []
+from tiny10_split import load_split, SPLIT_SEED
 
-        train_root = os.path.join(root, "train")
-        for idx, wnid in enumerate(wnids):
-            img_dir = os.path.join(train_root, wnid, "images")
-            if not os.path.isdir(img_dir):
-                continue
-            for fname in os.listdir(img_dir):
-                if fname.lower().endswith((".jpeg", ".jpg", ".png")):
-                    self.samples.append((os.path.join(img_dir, fname), idx))
-
-        print(f"TinyImageNetSubset: {len(self.samples)} images from {len(self.wnids)} classes.")
-
-    def __len__(self):
-        return len(self.samples)
-
-    def __getitem__(self, idx):
-        path, label = self.samples[idx]
-        img = Image.open(path).convert("RGB")
-        if self.transform is not None:
-            img = self.transform(img)
-        return img, label
-
-
-_selected_tiny_wnids = None
-
-
-def ensure_tinyimagenet_downloaded():
-    data_dir = "./data/tiny-imagenet-200"
-    if not os.path.exists(data_dir):
-        import urllib.request
-        import zipfile
-
-        url = "http://cs231n.stanford.edu/tiny-imagenet-200.zip"
-        print("Downloading TinyImageNet from:", url)
-        urllib.request.urlretrieve(url, "tiny.zip")
-        with zipfile.ZipFile("tiny.zip", "r") as zf:
-            zf.extractall(".")
-        print("Extracted TinyImageNet to ./tiny-imagenet-200")
-    return "./tiny-imagenet-200"
-
-
-def load_tinyimagenet10(transform_train, transform_test=None,
-                        seed_for_wnids: int = 0,
-                        train_ratio: float = 0.8,
-                        split_seed: int = 42):
-    global _selected_tiny_wnids
-
-    if transform_test is None:
-        transform_test = transform_train
-
-    data_dir = ensure_tinyimagenet_downloaded()
-    train_root = os.path.join(data_dir, "train")
-    wnids_txt = "tiny10_wnids.txt"
-
-    if _selected_tiny_wnids is None:
-        if os.path.exists(wnids_txt):
-            with open(wnids_txt, "r") as f:
-                _selected_tiny_wnids = [line.strip() for line in f if line.strip()]
-            print("Loaded TinyImageNet-10 wnids:", _selected_tiny_wnids)
-        else:
-            all_wnids = sorted(
-                d for d in os.listdir(train_root)
-                if os.path.isdir(os.path.join(train_root, d))
-            )
-            rnd = random.Random(seed_for_wnids)
-            _selected_tiny_wnids = rnd.sample(all_wnids, 10)
-            with open(wnids_txt, "w") as f:
-                for wnid in _selected_tiny_wnids:
-                    f.write(wnid + "\n")
-            print("Sampled wnids:", _selected_tiny_wnids)
-
-    full_ds = TinyImageNetSubset(data_dir, _selected_tiny_wnids, transform=None)
-
-    from collections import defaultdict
-    class_to_indices = defaultdict(list)
-    for i in range(len(full_ds)):
-        _, label = full_ds.samples[i]
-        class_to_indices[label].append(i)
-
-    rng = random.Random(split_seed)
-    train_indices = []
-    test_indices = []
-    for label in sorted(class_to_indices.keys()):
-        indices = class_to_indices[label]
-        rng.shuffle(indices)
-        n_train = int(len(indices) * train_ratio)
-        train_indices.extend(indices[:n_train])
-        test_indices.extend(indices[n_train:])
-
-    print(f"Train/Test split: {len(train_indices)} train, {len(test_indices)} test "
-          f"(ratio={train_ratio}, seed={split_seed})")
-
-    train_ds = _SubsetWithTransform(full_ds, train_indices, transform_train)
-    test_ds = _SubsetWithTransform(full_ds, test_indices, transform_test)
-
-    return train_ds, test_ds, len(_selected_tiny_wnids)
-
-
-class _SubsetWithTransform(torch.utils.data.Dataset):
-    """Like torch.utils.data.Subset, but allows overriding the transform."""
-
-    def __init__(self, dataset, indices, transform):
-        self.dataset = dataset
-        self.indices = indices
-        self.transform = transform
-
-    def __len__(self):
-        return len(self.indices)
-
-    def __getitem__(self, idx):
-        path, label = self.dataset.samples[self.indices[idx]]
-        img = Image.open(path).convert("RGB")
-        if self.transform is not None:
-            img = self.transform(img)
-        return img, label
 
 def load_cifar10_test(transform, data_root: str = "./data"):
     from torchvision.datasets import CIFAR10
@@ -292,8 +173,6 @@ def main():
     parser.add_argument("--out_curve", type=str, default="pnp_compare.pt")
     parser.add_argument("--seed", type=int, default=0)
 
-    parser.add_argument("--train_ratio", type=float, default=0.8, help="fraction of data for training")
-    parser.add_argument("--split_seed", type=int, default=42, help="seed for train/test split")
 
     parser.add_argument("--reset_head", action="store_true")
     parser.add_argument("--use_cosine", action="store_true")
@@ -307,13 +186,9 @@ def main():
     transform_train = build_transform(args.img_size)
     transform_test = build_transform(args.img_size)
 
-    suppression_train_ds, suppression_test_ds, num_classes = load_tinyimagenet10(
-        transform_train=transform_train,
-        transform_test=transform_test,
-        seed_for_wnids=0,
-        train_ratio=args.train_ratio,
-        split_seed=args.split_seed,
-    )
+    suppression_train_ds = load_split("finetune", transform_train)
+    suppression_test_ds = load_split("test", transform_test)
+    num_classes = 10
 
     suppression_train_loader = DataLoader(
         suppression_train_ds, batch_size=args.batch_size, shuffle=True,

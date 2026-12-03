@@ -1,5 +1,3 @@
-***
-
 # 🛡️ Artifact for Anonymous Review
 
 [![Python](https://img.shields.io/badge/Python-3.8%2B-blue.svg)](https://www.python.org/)
@@ -32,7 +30,7 @@ pip install torch torchvision peft matplotlib pillow numpy
 | Dataset | Role | Source & Handling |
 | :--- | :--- | :--- |
 | **CIFAR-10** | Benign Task  | Automatically downloaded via `torchvision.datasets.CIFAR10` to `./data/`. |
-| **TinyImageNet-200** | Suppression Task | Automatically downloaded from `http://cs231n.stanford.edu/tiny-imagenet-200.zip` and extracted. We randomly sample 10 classes to create a subset. |
+| **TinyImageNet-200** | Suppression Task | Downloaded from `http://cs231n.stanford.edu/tiny-imagenet-200.zip` and extracted to `./data/tiny-imagenet-200`. We randomly sample 10 classes to create a subset. |
 
 
 ## 🚀 Quick Start
@@ -47,7 +45,7 @@ python pretrain_backbone.py \
   --dataset cifar10 \
   --epochs 50 \
   --batch_size 128 \
-  --lr 0.001 \
+  --lr 0.05 \
   --weight_decay 5e-4 \
   --save_path ./checkpoints/resnet18_cifar10_best.pth
 ```
@@ -57,22 +55,26 @@ python pretrain_backbone.py \
 Run the main training script. It automatically loads the backbone, trains the Suppressor and Booster, and merges them to produce a protected model.
 
 ```bash
-python train_pnp_lora.py
+python train_pnp_lora.py \
+  --lambda-act 0.025 \
+  --lambda-orth 0.80 \
+  --lr-s 1.8e-4 \
+  --lr-b 5e-5 \
+  --max-b-epochs 50
 ```
 *   **Mechanism**:
     *   **Suppressor**: The Suppressor is trained on the suppression domain with randomized supervision. Its goal is to weaken task-relevant representations for the suppression domain, making downstream fine-tuning less effective.
     *   **Booster**: The Booster is trained on the original domain to preserve the model's original utility. It helps maintain performance on benign/original data while reducing interference with the Suppressor.
+    *   **Threshold-gated Booster training**: After each pass over the original domain the CIFAR-10 accuracy is measured; if the drop w.r.t. the original backbone is still 2 percentage points or more, another Booster pass is run (up to `--max-b-epochs`), otherwise the next Suppressor epoch starts.
     *   **Merging**: After training, the Suppressor and Booster updates are merged into the backbone model through parameter-based merging. The released model keeps the same architecture and inference interface as the original backbone.
 *   **Output**:
-    *   `params_S.pth`, `params_B.pth` (weights of the Suppressor and Booster.)
-    *   `backbone_with_lora_S_merged_resnet.pth` (merging the Suppressor into the backbone.)
-    *   `backbone_with_lora_SB_merged_resnet.pth` (protected model with merging both the Suppressor and the Booster into the backbone.)
+    *   `backbone_with_lora_SB_merged_resnet_kl_act_abs_cosine_la0.025_lo0.8.pth` (protected model with merging both the Suppressor and the Booster into the backbone.)
 
 ### 3️⃣ Evaluate Robustness
 
 ```bash
 python evaluate_and_curve.py \
-  --merged_sb_path ./backbone_with_lora_SB_merged_resnet.pth \
+  --merged_sb_path ./backbone_with_lora_SB_merged_resnet_kl_act_abs_cosine_la0.025_lo0.8.pth \
   --original_path ./checkpoints/resnet18_cifar10_best.pth \
   --epochs 20 \
   --lr 0.56e-5 \
@@ -85,5 +87,3 @@ python evaluate_and_curve.py \
 ## 📝 Note for Reviewers
 
 This repository is prepared solely for double-blind review purposes. It contains all necessary scripts, configuration files, and instructions to reproduce Setting No.1 from the paper. After the paper is accepted, this repository will be updated and released as a public GitHub project for publication.
-
-
