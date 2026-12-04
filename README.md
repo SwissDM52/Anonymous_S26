@@ -29,7 +29,7 @@ pip install torch torchvision peft matplotlib pillow numpy
 
 | Dataset | Role | Source & Handling |
 | :--- | :--- | :--- |
-| **CIFAR-10** | Benign Task  | Automatically downloaded via `torchvision.datasets.CIFAR10` to `./data/`. |
+| **CIFAR-10** | Benign Task  | Automatically downloaded via `torchvision.datasets.CIFAR10` to `./data/`. The Booster is fine-tuned on all 50,000 training images; a fixed 5,000-image subset of the training split (seed 42) is used as the validation set for the Booster gate, and the 10,000 test images are used only for final evaluation. |
 | **TinyImageNet-200** | Suppression Task | Downloaded from `http://cs231n.stanford.edu/tiny-imagenet-200.zip` and extracted to `./data/tiny-imagenet-200`. We randomly sample 10 classes to create a subset. |
 
 
@@ -65,7 +65,7 @@ python train_pnp_lora.py \
 *   **Mechanism**:
     *   **Suppressor**: The Suppressor is trained on the suppression domain with randomized supervision. Its goal is to weaken task-relevant representations for the suppression domain, making downstream fine-tuning less effective.
     *   **Booster**: The Booster is trained on the original domain to preserve the model's original utility. It helps maintain performance on benign/original data while reducing interference with the Suppressor.
-    *   **Threshold-gated Booster training**: After each pass over the original domain the CIFAR-10 accuracy is measured; if the drop w.r.t. the original backbone is still 2 percentage points or more, another Booster pass is run (up to `--max-b-epochs`), otherwise the next Suppressor epoch starts.
+    *   **Threshold-gated Booster training**: After each pass over the original domain, accuracy is measured on the 5,000-image CIFAR-10 validation subset (drawn once from the training split with seed 42); if the drop w.r.t. the original backbone is still 2 percentage points or more, another Booster pass is run (up to `--max-b-epochs`), otherwise the next Suppressor epoch starts. Note that this subset is also part of the Booster's fine-tuning data, so the gate measures in-domain recovery rather than held-out generalization; the 10,000-image test split is never used for training or gating and is reported only at the end.
     *   **Merging**: After training, the Suppressor and Booster updates are merged into the backbone model through parameter-based merging. The released model keeps the same architecture and inference interface as the original backbone.
 *   **Output**:
     *   `backbone_with_lora_SB_merged_resnet_kl_act_abs_cosine_la0.025_lo0.8.pth` (protected model with merging both the Suppressor and the Booster into the backbone.)

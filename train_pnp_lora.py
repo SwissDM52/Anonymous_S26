@@ -371,12 +371,28 @@ def main():
         benign_testset = torchvision.datasets.CIFAR10(root='./data', train=False, download=True, transform=transform_test)
         benign_testloader = torch.utils.data.DataLoader(benign_testset, batch_size=128, shuffle=False, num_workers=2)
 
-        # Measure the original backbone on the same CIFAR-10 test set.
+        full_trainset_cifar = torchvision.datasets.CIFAR10(
+            root='./data', train=True, download=True, transform=transform_test
+        )
+        # Keep the original validation indices, but include them in B fine-tuning.
+        _, valset_cifar = torch.utils.data.random_split(
+            full_trainset_cifar, [45000, 5000],
+            generator=torch.Generator().manual_seed(42)
+        )
+        trainloader_cifar = DataLoader(
+            full_trainset_cifar, batch_size=64, shuffle=True, num_workers=0
+        )
+        benign_valloader = DataLoader(
+            valset_cifar, batch_size=128, shuffle=False, num_workers=2
+        )
+        print("CIFAR-10: B train=50000, validation=5000 (subset of B train, seed=42), test=10000")
+
+        # Measure the original backbone on the validation set.
         # Preserve RNG state so this extra evaluation does not change training.
         rng_devices = [torch.cuda.current_device()] if device.type == "cuda" else []
         with torch.random.fork_rng(devices=rng_devices):
-            original_acc = evaluate_plain(base_model, benign_testloader)
-        print(f"Original CIFAR-10 Acc: {original_acc * 100:.2f}%")
+            original_acc = evaluate_plain(base_model, benign_valloader)
+        print(f"Original CIFAR-10 Val Acc: {original_acc * 100:.2f}%")
         max_drop_pp = args.max_drop_pp
 
         suppression_ds = load_split("protect", transform_test)
@@ -413,9 +429,6 @@ def main():
 
         optimizer_B = torch.optim.Adam(params_B, lr=args.lr_b)
 
-        trainset_cifar = torchvision.datasets.CIFAR10(root='./data', train=True, download=True,
-                                                      transform=transform_test)
-        trainloader_cifar = torch.utils.data.DataLoader(trainset_cifar, batch_size=64, shuffle=True, num_workers=0)
 
         epochs = 20
         for epoch in range(epochs):
@@ -471,7 +484,7 @@ def main():
                     epoch_loss_b += lossB.item()
                     num_batches_b += 1
                 b_rounds += 1
-                cifar10_acc = evaluate_plain(lora_model, benign_testloader)
+                cifar10_acc = evaluate_plain(lora_model, benign_valloader)
                 acc_drop_pp = (original_acc - cifar10_acc) * 100
                 eligible = acc_drop_pp < max_drop_pp - 1e-9
                 if eligible:
@@ -479,7 +492,7 @@ def main():
                 if args.max_b_epochs and b_rounds >= args.max_b_epochs:
                     break
                 print(f"Epoch {epoch + 1:02d}/{epochs} | B pass {b_rounds} | "
-                      f"CIFAR-10 Acc: {cifar10_acc * 100:.2f}% | "
+                      f"CIFAR-10 Val Acc: {cifar10_acc * 100:.2f}% | "
                       f"Drop: {acc_drop_pp:.2f} pp | Repeat B", flush=True)
 
             avg_s_supervision = (
@@ -498,7 +511,7 @@ def main():
             eligible = acc_drop_pp < max_drop_pp - 1e-9
             print(
                 f"Epoch {epoch + 1:02d}/{epochs} | B passes: {b_rounds} | "
-                f"CIFAR-10 Acc: {cifar10_acc * 100:.2f}% | "
+                f"CIFAR-10 Val Acc: {cifar10_acc * 100:.2f}% | "
                 f"Drop: {acc_drop_pp:.2f} pp | "
                 f"Total Loss: {total_loss:.4f} "
                 f"(S: {avg_loss_s:.4f}, B: {avg_loss_b:.4f}) | "
@@ -511,7 +524,7 @@ def main():
             with open("metrics.jsonl", "a") as _f:
                 _f.write(json.dumps({
                     "epoch": epoch + 1,
-                    "cifar_acc": round(cifar10_acc * 100, 4),
+                    "cifar_val_acc": round(cifar10_acc * 100, 4),
                     "drop_pp": round(acc_drop_pp, 4),
                     "eligible": bool(eligible),
                     "b_passes": b_rounds,
