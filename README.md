@@ -65,7 +65,7 @@ python train_pnp_lora.py \
 
 *   **Output**:  protected model with merging both the Suppressor and the Booster into the backbone.
 
-### 3️⃣ Evaluate Robustness
+### 3️⃣ Evaluation
 
 ```bash
 python evaluate_and_curve.py \
