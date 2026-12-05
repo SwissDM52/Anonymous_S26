@@ -62,11 +62,8 @@ python train_pnp_lora.py \
   --lr-b 5e-5 \
   --max-b-epochs 50
 ```
-*   **Mechanism**:
-    *   **Suppressor**: The Suppressor is trained on the suppression domain with randomized supervision. Its goal is to weaken task-relevant representations for the suppression domain, making downstream fine-tuning less effective.
-    *   **Booster**: The Booster is trained on the original domain to preserve the model's original utility. It helps maintain performance on benign/original data while reducing interference with the Suppressor.
-    *   **Merging**: After training, the Suppressor and Booster updates are merged into the backbone model through parameter-based merging. The released model keeps the same architecture and inference interface as the original backbone.
-*   **Output**:  rotected model with merging both the Suppressor and the Booster into the backbone.)
+
+*   **Output**:  protected model with merging both the Suppressor and the Booster into the backbone.
 
 ### 3️⃣ Evaluate Robustness
 
